@@ -6,6 +6,18 @@
 
 const reactRoutes = new Set([
     "/",
+    "/about-us",
+    "/services/seo-service",
+    "/services/local-seo-service",
+    "/services/link-building",
+    "/services/ppc-google-ads",
+    "/services/social-media-marketing",
+    "/services/web-design-development",
+    "/services/app-development",
+    "/services/video-marketing",
+    "/services/content-marketing",
+    "/faqs",
+    "/contact-us",
 ]);
 
 /*
