@@ -17,7 +17,7 @@ app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
 app.get('/health', (req, res) => {
-  return sendRes(res, 200, true, 'Server is healthy', { status: 'ok' });
+  return sendRes(res, 200, true, 'Server is healthy', { status: 'ok', timestamp: new Date().toISOString() });
 });
 
 const reactBuildPath = path.join(__dirname, 'react-app');

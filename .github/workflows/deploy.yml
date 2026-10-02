@@ -1,0 +1,73 @@
+name: Deploy Production
+
+on:
+  push:
+    branches:
+      - main
+
+concurrency:
+  group: production-deployment
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    name: Deploy to EC2
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Deploy to EC2
+        uses: appleboy/ssh-action@v1.2.2
+        with:
+          host: ${{ secrets.EC2_HOST }}
+          username: ${{ secrets.EC2_USERNAME }}
+          key: ${{ secrets.EC2_SSH_KEY }}
+          port: ${{ secrets.EC2_PORT }}
+          script_stop: true
+          script: |
+            set -e
+
+            cd /home/ubuntu/dgp-website-backend
+
+            echo "======================================"
+            echo "Pulling latest main branch..."
+            echo "======================================"
+
+            git fetch origin main
+            git reset --hard origin/main
+
+            echo "======================================"
+            echo "Installing dependencies..."
+            echo "======================================"
+
+            npm ci --omit=dev
+
+            echo "======================================"
+            echo "Building application..."
+            echo "======================================"
+
+            npm run build
+
+            echo "======================================"
+            echo "Restarting PM2 application..."
+            echo "======================================"
+
+            pm2 restart dgp-website --update-env
+
+            echo "======================================"
+            echo "Waiting for application..."
+            echo "======================================"
+
+            sleep 3
+
+            echo "======================================"
+            echo "Health check..."
+            echo "======================================"
+
+            HEALTH_RESPONSE=$(curl --fail --silent http://127.0.0.1:4001/health)
+
+            echo "Health response:"
+            echo "$HEALTH_RESPONSE"
+
+            echo "======================================"
+            echo "Deployment successful."
+            echo "======================================"
