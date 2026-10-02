@@ -22,7 +22,7 @@ jobs:
           username: ${{ secrets.EC2_USERNAME }}
           key: ${{ secrets.EC2_SSH_KEY }}
           port: ${{ secrets.EC2_PORT }}
-          script_stop: true
+          command_timeout: 10m
           script: |
             set -e
 
@@ -42,12 +42,6 @@ jobs:
             npm ci --omit=dev
 
             echo "======================================"
-            echo "Building application..."
-            echo "======================================"
-
-            npm run build
-
-            echo "======================================"
             echo "Restarting PM2 application..."
             echo "======================================"
 
@@ -63,7 +57,7 @@ jobs:
             echo "Health check..."
             echo "======================================"
 
-            HEALTH_RESPONSE=$(curl --fail --silent http://127.0.0.1:4001/health)
+            HEALTH_RESPONSE=$(curl --fail --silent --show-error http://127.0.0.1:4001/health)
 
             echo "Health response:"
             echo "$HEALTH_RESPONSE"
