@@ -53,7 +53,7 @@ app.get(/.*/, (req, res) => {
   }
 
   if (!isReactRoute(req.path)) {
-    return res.status(404).send('Route not found');
+    return res.status(404).sendFile(reactIndexPath);
   }
 
   return res.sendFile(reactIndexPath);
