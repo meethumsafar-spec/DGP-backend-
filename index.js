@@ -2,9 +2,12 @@ import dotenv from 'dotenv';
 import express from 'express';
 import path from 'path';
 import fs from 'fs';
+import cors from 'cors';
 import { fileURLToPath } from 'url';
 import sendRes from './utils/sendRes.js';
 import { isReactRoute } from './utils/clientRoutes.js';
+
+import contactRoutes from './routes/contactRoutes.js';
 
 dotenv.config();
 
@@ -16,9 +19,21 @@ const __dirname = path.dirname(__filename);
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
+const allowedOrigins = process.env.CLIENT_URL ? process.env.CLIENT_URL.split(',') : ['*'];
+
+app.use(cors({
+  origin: allowedOrigins,
+  methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization'],
+}));
+
 app.get('/health', (req, res) => {
   return sendRes(res, 200, true, 'Server is healthy', { status: 'ok', timestamp: new Date().toISOString() });
 });
+
+const baseApiPath = '/api/v1';
+app.use(`${baseApiPath}/contact`, contactRoutes);
+
 
 const reactBuildPath = path.join(__dirname, 'react-app');
 const reactIndexPath = path.join(reactBuildPath, 'index.html');
