@@ -1,4 +1,4 @@
-const CACHE_NAME = 'dgp-media-v2'
+const CACHE_NAME = 'dgp-media-v3'
 
 self.addEventListener('install', (event) => {
   event.waitUntil(self.skipWaiting())
@@ -33,7 +33,16 @@ self.addEventListener('fetch', (event) => {
 
     try {
       const response = await fetch(request)
-      if (response.ok && response.type === 'basic') {
+      const contentType = response.headers.get('content-type') || ''
+      const isValidMedia = request.destination === 'image'
+        ? contentType.startsWith('image/')
+        : request.destination === 'video'
+          ? contentType.startsWith('video/')
+          : request.destination === 'font'
+            ? /font|woff|ttf|otf/i.test(contentType)
+            : true
+
+      if (response.ok && response.type === 'basic' && isValidMedia) {
         await cache.put(request, response.clone())
       }
       return response

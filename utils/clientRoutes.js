@@ -18,6 +18,8 @@ const reactRoutes = new Set([
     "/services/content-marketing",
     "/faqs",
     "/contact-us",
+    "/service",
+    "/pricing",
 ]);
 
 /*
