@@ -8,6 +8,7 @@ import sendRes from './utils/sendRes.js';
 import { isReactRoute } from './utils/clientRoutes.js';
 
 import contactRoutes from './routes/contactRoutes.js';
+import paymentRoutes from './routes/paymentRoutes.js';
 
 dotenv.config();
 
@@ -33,6 +34,7 @@ app.get('/health', (req, res) => {
 
 const baseApiPath = '/api/v1';
 app.use(`${baseApiPath}/contact`, contactRoutes);
+app.use(`${baseApiPath}/payment`, paymentRoutes);
 
 
 const reactBuildPath = path.join(__dirname, 'react-app');
