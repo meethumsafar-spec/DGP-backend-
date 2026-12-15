@@ -4,73 +4,138 @@ import nodemailer from 'nodemailer';
 import PDFDocument from 'pdfkit';
 
 /* ============================================================
-   SHARED HELPERS
-   ============================================================ */
+   CONFIGURATION & SHARED HELPERS
+============================================================ */
 
 const getRazorpay = () => {
   const key_id = process.env.RAZORPAY_KEY_ID;
   const key_secret = process.env.RAZORPAY_KEY_SECRET;
+
   if (!key_id || !key_secret) {
     throw new Error('Razorpay credentials are not configured');
   }
-  return { client: new Razorpay({ key_id, key_secret }), key_id };
+
+  return {
+    client: new Razorpay({ key_id, key_secret }),
+    key_id,
+  };
 };
 
 const getPayPalConfig = () => {
   const clientId = process.env.PAYPAL_CLIENT_ID;
   const clientSecret = process.env.PAYPAL_CLIENT_SECRET;
+
   if (!clientId || !clientSecret) {
     throw new Error('PayPal credentials are not configured');
   }
+
+  const environment = (process.env.PAYPAL_ENV || 'sandbox').toLowerCase();
+
+  if (!['sandbox', 'live'].includes(environment)) {
+    throw new Error('Invalid PAYPAL_ENV configuration');
+  }
+
   return {
     clientId,
     clientSecret,
     baseUrl:
-      process.env.PAYPAL_ENV === 'live'
+      environment === 'live'
         ? 'https://api-m.paypal.com'
         : 'https://api-m.sandbox.paypal.com',
   };
 };
 
-/* PayPal OAuth token cache (module-level, survives across requests) */
+const isValidEmail = (email) => {
+  return (
+    typeof email === 'string' &&
+    /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())
+  );
+};
+
+const escapeHtml = (value = '') => {
+  return String(value).replace(/[&<>"']/g, (char) => {
+    const entities = {
+      '&': '&amp;',
+      '<': '&lt;',
+      '>': '&gt;',
+      '"': '&quot;',
+      "'": '&#39;',
+    };
+
+    return entities[char];
+  });
+};
+
+const getErrorMessage = (error) =>
+  error?.message || 'Unexpected payment error';
+
+/* ============================================================
+   PAYPAL ACCESS TOKEN CACHE
+============================================================ */
+
 let paypalToken = null;
 let paypalTokenExpiresAt = 0;
+let paypalTokenRequest = null;
 
 const getPayPalAccessToken = async () => {
-  if (paypalToken && Date.now() < paypalTokenExpiresAt) return paypalToken;
-
-  const { clientId, clientSecret, baseUrl } = getPayPalConfig();
-  const auth = Buffer.from(`${clientId}:${clientSecret}`).toString('base64');
-
-  const response = await fetch(`${baseUrl}/v1/oauth2/token`, {
-    method: 'POST',
-    headers: {
-      Authorization: `Basic ${auth}`,
-      'Content-Type': 'application/x-www-form-urlencoded',
-    },
-    body: 'grant_type=client_credentials',
-  });
-
-  if (!response.ok) {
-    const text = await response.text();
-    throw new Error(`PayPal auth failed: ${response.status} ${text}`);
+  if (paypalToken && Date.now() < paypalTokenExpiresAt) {
+    return paypalToken;
   }
 
-  const data = await response.json();
-  paypalToken = data.access_token;
-  // Refresh 60s before actual expiry
-  paypalTokenExpiresAt = Date.now() + (data.expires_in - 60) * 1000;
-  return paypalToken;
+  // Prevent simultaneous requests from fetching multiple tokens.
+  if (paypalTokenRequest) {
+    return paypalTokenRequest;
+  }
+
+  paypalTokenRequest = (async () => {
+    const { clientId, clientSecret, baseUrl } = getPayPalConfig();
+
+    const auth = Buffer.from(
+      `${clientId}:${clientSecret}`
+    ).toString('base64');
+
+    const response = await fetch(`${baseUrl}/v1/oauth2/token`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Basic ${auth}`,
+        'Content-Type': 'application/x-www-form-urlencoded',
+      },
+      body: 'grant_type=client_credentials',
+    });
+
+    const data = await response.json();
+
+    if (!response.ok || !data.access_token) {
+      console.error('PayPal authentication failed:', {
+        status: response.status,
+        message: data?.error_description || data?.message,
+      });
+
+      throw new Error('Unable to authenticate with PayPal');
+    }
+
+    paypalToken = data.access_token;
+
+    const expiresIn = Number(data.expires_in) || 300;
+
+    // Refresh before expiry.
+    paypalTokenExpiresAt =
+      Date.now() + Math.max(expiresIn - 60, 30) * 1000;
+
+    return paypalToken;
+  })();
+
+  try {
+    return await paypalTokenRequest;
+  } finally {
+    paypalTokenRequest = null;
+  }
 };
 
 /* ============================================================
    PDF RECEIPT GENERATOR
-   ============================================================ */
+============================================================ */
 
-/**
- * Generates a payment receipt PDF in memory and returns a Buffer.
- * No temp files, no Chromium — uses pdfkit's built-in Helvetica font.
- */
 const generateReceiptPdf = ({
   customerName = 'Customer',
   customerEmail = '',
@@ -79,18 +144,27 @@ const generateReceiptPdf = ({
   paymentId = '—',
   orderId = '—',
   provider = '—',
-  date = new Date(),
-}) =>
-  new Promise((resolve, reject) => {
+}) => {
+  return new Promise((resolve, reject) => {
     try {
-      const doc = new PDFDocument({ size: 'A4', margin: 50 });
+      const doc = new PDFDocument({
+        size: 'A4',
+        margin: 50,
+      });
+
       const chunks = [];
-      doc.on('data', (c) => chunks.push(c));
-      doc.on('end', () => resolve(Buffer.concat(chunks)));
+
+      doc.on('data', (chunk) => chunks.push(chunk));
+
+      doc.on('end', () => {
+        resolve(Buffer.concat(chunks));
+      });
+
       doc.on('error', reject);
 
       const amountStr = `${currency} ${Number(amount).toFixed(2)}`;
-      const dateStr = date.toLocaleString('en-IN', {
+
+      const dateStr = new Date().toLocaleString('en-IN', {
         timeZone: 'Asia/Kolkata',
         dateStyle: 'medium',
         timeStyle: 'short',
@@ -101,124 +175,154 @@ const generateReceiptPdf = ({
       const MUTED = '#77736e';
       const LIGHT = '#f7f7f5';
 
-      /* ---------- Header band ---------- */
+      // Header
       doc.rect(0, 0, doc.page.width, 110).fill(ORANGE);
+
       doc
         .fillColor('#ffffff')
         .font('Helvetica-Bold')
         .fontSize(22)
         .text('Digital Growth Partner', 50, 40);
+
       doc
         .font('Helvetica')
         .fontSize(11)
         .text('Payment Receipt', 50, 70);
 
-      /* ---------- Status pill ---------- */
+      // Status
       doc
         .roundedRect(doc.page.width - 170, 42, 120, 26, 13)
         .fill('#ffffff');
+
       doc
         .fillColor(ORANGE)
         .font('Helvetica-Bold')
-        .fontSize(10)
+        .fontSize(9)
         .text('PAYMENT CONFIRMED', doc.page.width - 162, 50, {
           width: 104,
           align: 'center',
         });
 
-      /* ---------- Meta ---------- */
+      // Receipt metadata
       let y = 150;
+
       doc.fillColor(MUTED).font('Helvetica').fontSize(10);
       doc.text('Receipt No.', 50, y);
       doc.text('Date', 320, y);
+
       doc.fillColor(DARK).font('Helvetica-Bold').fontSize(11);
       doc.text(String(paymentId), 50, y + 16);
       doc.text(dateStr, 320, y + 16);
 
-      /* ---------- Divider ---------- */
+      // Divider
       y += 50;
+
       doc
         .moveTo(50, y)
         .lineTo(doc.page.width - 50, y)
         .strokeColor('#e7e5e1')
-        .lineWidth(1)
         .stroke();
 
-      /* ---------- Billed to ---------- */
+      // Customer details
       y += 24;
-      doc.fillColor(MUTED).font('Helvetica').fontSize(10).text('BILLED TO', 50, y);
+
+      doc.fillColor(MUTED).font('Helvetica').fontSize(10);
+      doc.text('BILLED TO', 50, y);
+
       y += 16;
+
       doc
         .fillColor(DARK)
         .font('Helvetica-Bold')
         .fontSize(13)
         .text(customerName || 'Customer', 50, y);
+
       y += 18;
+
       doc
         .fillColor(MUTED)
         .font('Helvetica')
         .fontSize(10)
         .text(customerEmail || '—', 50, y);
 
-      /* ---------- Table ---------- */
+      // Payment table
       y += 40;
+
       const tableTop = y;
-      doc.rect(50, tableTop, doc.page.width - 100, 30).fill(LIGHT);
+
+      doc
+        .rect(50, tableTop, doc.page.width - 100, 30)
+        .fill(LIGHT);
+
       doc.fillColor(DARK).font('Helvetica-Bold').fontSize(10);
+
       doc.text('Description', 62, tableTop + 10);
+
       doc.text('Amount', doc.page.width - 180, tableTop + 10, {
         width: 118,
         align: 'right',
       });
 
       y = tableTop + 42;
+
       doc.fillColor(DARK).font('Helvetica').fontSize(11);
       doc.text('Service payment', 62, y);
+
       doc.text(amountStr, doc.page.width - 180, y, {
         width: 118,
         align: 'right',
       });
 
-      /* ---------- Divider ---------- */
+      // Total divider
       y += 28;
+
       doc
         .moveTo(50, y)
         .lineTo(doc.page.width - 50, y)
         .strokeColor('#e7e5e1')
         .stroke();
 
-      /* ---------- Total ---------- */
+      // Total
       y += 14;
+
       doc.fillColor(DARK).font('Helvetica-Bold').fontSize(13);
+
       doc.text('Total Paid', doc.page.width - 180, y, {
         width: 118,
         align: 'right',
       });
-      doc.fillColor(ORANGE).font('Helvetica-Bold').fontSize(16);
+
+      doc.fillColor(ORANGE).fontSize(16);
+
       doc.text(amountStr, doc.page.width - 180, y + 18, {
         width: 118,
         align: 'right',
       });
 
-      /* ---------- Payment details ---------- */
+      // Payment details
       y += 70;
+
       const details = [
         ['Payment Method', provider],
         ['Payment ID', paymentId],
         ['Order ID', orderId],
       ];
-      doc.fontSize(10);
+
       details.forEach(([label, value]) => {
-        doc.fillColor(MUTED).font('Helvetica').text(label, 50, y);
+        doc.fillColor(MUTED).font('Helvetica').fontSize(10);
+        doc.text(label, 50, y);
+
         doc
           .fillColor(DARK)
           .font('Helvetica-Bold')
           .text(String(value || '—'), 180, y);
+
         y += 18;
       });
 
-      /* ---------- Footer ---------- */
+      // Footer
       const footerY = doc.page.height - 70;
+
       doc
         .fillColor(MUTED)
         .font('Helvetica')
@@ -227,64 +331,81 @@ const generateReceiptPdf = ({
           'Thank you for your business. This is a computer-generated receipt and does not require a signature.',
           50,
           footerY,
-          { width: doc.page.width - 100, align: 'center' }
+          {
+            width: doc.page.width - 100,
+            align: 'center',
+          }
         );
+
       doc.text('support@digitalgrowthpartner.com', 50, footerY + 16, {
         width: doc.page.width - 100,
         align: 'center',
       });
 
       doc.end();
-    } catch (err) {
-      reject(err);
+    } catch (error) {
+      reject(error);
     }
-  });
-
-/* ============================================================
-   EMAIL NOTIFICATION
-   ============================================================ */
-
-const createTransporter = () => {
-  return nodemailer.createTransport({
-    host: process.env.SMTP_HOST || 'smtp.gmail.com',
-    port: Number(process.env.SMTP_PORT) || 587,
-    secure: false,
-    auth: {
-      user: process.env.SMTP_USER,
-      pass: process.env.SMTP_PASS,
-    },
   });
 };
 
-/**
- * Sends payment confirmation emails to both the customer and the admin,
- * with a PDF receipt attached.
- * Fire-and-forget: callers should .catch() and not await it.
- */
+/* ============================================================
+   PAYMENT EMAIL NOTIFICATIONS
+============================================================ */
+
 export const sendPaymentEmails = async ({
   customerEmail,
   customerName,
   amount,
-  currency,
+  currency = 'INR',
   paymentId,
   orderId,
   provider,
 }) => {
-  const transporter = createTransporter();
-  const adminEmail = process.env.ADMIN_EMAIL;
-  const fromAddress = process.env.SMTP_USER;
+  if (!isValidEmail(customerEmail)) {
+    console.warn('Payment email skipped: invalid customer email');
+    return;
+  }
 
-  const amountStr = `${currency} ${Number(amount).toFixed(2)}`;
+  const smtpUser = process.env.SMTP_USER;
+  const smtpPass = process.env.SMTP_PASS;
+
+  if (!smtpUser || !smtpPass) {
+    console.warn('Payment email skipped: SMTP credentials not configured');
+    return;
+  }
+
+  const port = Number(process.env.SMTP_PORT) || 587;
+
+  const transporter = nodemailer.createTransport({
+    host: process.env.SMTP_HOST || 'smtp.gmail.com',
+    port,
+    secure: port === 465,
+    auth: {
+      user: smtpUser,
+      pass: smtpPass,
+    },
+  });
+
+  const safeName = escapeHtml(customerName || 'Customer');
+  const safeEmail = escapeHtml(customerEmail);
+  const safePaymentId = escapeHtml(paymentId || '—');
+  const safeOrderId = escapeHtml(orderId || '—');
+  const safeProvider = escapeHtml(provider || '—');
+  const safeAmount = escapeHtml(
+    `${currency} ${Number(amount).toFixed(2)}`
+  );
+
   const timestamp = new Date().toLocaleString('en-IN', {
     timeZone: 'Asia/Kolkata',
     dateStyle: 'medium',
     timeStyle: 'short',
   });
 
-  /* ---------- Build PDF receipt (in memory) ---------- */
-  let pdfBuffer = null;
+  let attachments = [];
+
   try {
-    pdfBuffer = await generateReceiptPdf({
+    const pdfBuffer = await generateReceiptPdf({
       customerName,
       customerEmail,
       amount,
@@ -293,128 +414,135 @@ export const sendPaymentEmails = async ({
       orderId,
       provider,
     });
-  } catch (err) {
-    console.error('Receipt PDF generation failed:', err?.message || err);
-    // Continue without attachment — email still sends
-  }
 
-  const attachment = pdfBuffer
-    ? {
+    attachments = [
+      {
         filename: `receipt-${paymentId || Date.now()}.pdf`,
         content: pdfBuffer,
         contentType: 'application/pdf',
-      }
-    : null;
+      },
+    ];
+  } catch (error) {
+    console.error('Receipt PDF generation failed:', getErrorMessage(error));
+  }
 
-  /* ---------- Customer email ---------- */
   const customerMail = {
-    from: `"Digital Growth Partner" <${fromAddress}>`,
+    from: `"Digital Growth Partner" <${smtpUser}>`,
     to: customerEmail,
-    subject: `Payment Confirmed — ${amountStr} received`,
+    subject: `Payment Confirmed — ${safeAmount} received`,
     html: `
-      <div style="font-family:Poppins,Arial,sans-serif;max-width:560px;margin:0 auto;color:#20201f">
-        <div style="background:#fff9f3;padding:28px 32px;border-radius:16px 16px 0 0;border-bottom:3px solid #f26722">
-          <h2 style="margin:0;font-size:20px;color:#20201f">Payment Received ✅</h2>
-          <p style="margin:6px 0 0;font-size:13px;color:#6a6864">Thank you for your payment.</p>
+      <div style="font-family:Arial,sans-serif;max-width:560px;margin:auto;color:#20201f">
+        <div style="background:#fff9f3;padding:28px;border-bottom:3px solid #f26722">
+          <h2>Payment Received</h2>
+          <p>Thank you for your payment.</p>
         </div>
-        <div style="padding:28px 32px;border:1px solid #e7e5e1;border-top:0;border-radius:0 0 16px 16px">
-          <p style="font-size:14px;line-height:1.7">Hi ${customerName || 'there'},</p>
-          <p style="font-size:14px;line-height:1.7">
-            We've received your payment of <strong>${amountStr}</strong>.
-            Your transaction has been confirmed and our team will be in touch shortly
-            regarding your service.
+
+        <div style="padding:28px;border:1px solid #e7e5e1">
+          <p>Hi ${safeName},</p>
+
+          <p>
+            We have received your payment of
+            <strong>${safeAmount}</strong>.
           </p>
-          <table style="width:100%;border-collapse:collapse;margin:20px 0;font-size:13px">
+
+          <table style="width:100%;border-collapse:collapse;font-size:13px">
             <tr>
-              <td style="padding:8px 0;color:#77736e;border-bottom:1px solid #f0eeea">Amount</td>
-              <td style="padding:8px 0;text-align:right;font-weight:600;border-bottom:1px solid #f0eeea">${amountStr}</td>
+              <td>Amount</td>
+              <td style="text-align:right">${safeAmount}</td>
             </tr>
             <tr>
-              <td style="padding:8px 0;color:#77736e;border-bottom:1px solid #f0eeea">Payment ID</td>
-              <td style="padding:8px 0;text-align:right;font-family:monospace;font-size:12px;border-bottom:1px solid #f0eeea">${paymentId || '—'}</td>
+              <td>Payment ID</td>
+              <td style="text-align:right">${safePaymentId}</td>
             </tr>
             <tr>
-              <td style="padding:8px 0;color:#77736e;border-bottom:1px solid #f0eeea">Order ID</td>
-              <td style="padding:8px 0;text-align:right;font-family:monospace;font-size:12px;border-bottom:1px solid #f0eeea">${orderId || '—'}</td>
+              <td>Order ID</td>
+              <td style="text-align:right">${safeOrderId}</td>
             </tr>
             <tr>
-              <td style="padding:8px 0;color:#77736e;border-bottom:1px solid #f0eeea">Method</td>
-              <td style="padding:8px 0;text-align:right;font-weight:600;border-bottom:1px solid #f0eeea">${provider}</td>
+              <td>Method</td>
+              <td style="text-align:right">${safeProvider}</td>
             </tr>
             <tr>
-              <td style="padding:8px 0;color:#77736e">Date</td>
-              <td style="padding:8px 0;text-align:right;border-bottom:1px solid #f0eeea">${timestamp}</td>
+              <td>Date</td>
+              <td style="text-align:right">${escapeHtml(timestamp)}</td>
             </tr>
           </table>
-          <p style="font-size:12px;color:#77736e;line-height:1.7">
-            Your receipt is attached as a PDF. If you have any questions, reply to this email
-            or contact us via our website.
-          </p>
-          <p style="font-size:13px;margin-top:24px">— Digital Growth Partner Team</p>
+
+          <p>Your receipt is attached as a PDF.</p>
+          <p>— Digital Growth Partner Team</p>
         </div>
       </div>
     `,
-    ...(attachment ? { attachments: [attachment] } : {}),
+    attachments,
   };
 
-  /* ---------- Admin email ---------- */
-  const adminMail = adminEmail
+  const adminEmail = process.env.ADMIN_EMAIL;
+
+  const adminMail = isValidEmail(adminEmail)
     ? {
-        from: `"DGP Payments" <${fromAddress}>`,
+        from: `"DGP Payments" <${smtpUser}>`,
         to: adminEmail,
-        subject: `💰 New Payment: ${amountStr} from ${customerEmail}`,
+        subject: `New Payment: ${safeAmount} from ${safeEmail}`,
         html: `
-          <div style="font-family:Poppins,Arial,sans-serif;max-width:560px;margin:0 auto;color:#20201f">
+          <div style="font-family:Arial,sans-serif">
             <h2 style="color:#f26722">New Payment Received</h2>
-            <table style="width:100%;border-collapse:collapse;font-size:13px;margin-top:16px">
-              <tr><td style="padding:8px 0;color:#77736e;border-bottom:1px solid #f0eeea">Customer</td><td style="padding:8px 0;text-align:right;border-bottom:1px solid #f0eeea">${customerName || 'N/A'} &lt;${customerEmail || 'N/A'}&gt;</td></tr>
-              <tr><td style="padding:8px 0;color:#77736e;border-bottom:1px solid #f0eeea">Amount</td><td style="padding:8px 0;text-align:right;font-weight:600;border-bottom:1px solid #f0eeea">${amountStr}</td></tr>
-              <tr><td style="padding:8px 0;color:#77736e;border-bottom:1px solid #f0eeea">Provider</td><td style="padding:8px 0;text-align:right;border-bottom:1px solid #f0eeea">${provider}</td></tr>
-              <tr><td style="padding:8px 0;color:#77736e;border-bottom:1px solid #f0eeea">Payment ID</td><td style="padding:8px 0;text-align:right;font-family:monospace;font-size:12px;border-bottom:1px solid #f0eeea">${paymentId || '—'}</td></tr>
-              <tr><td style="padding:8px 0;color:#77736e;border-bottom:1px solid #f0eeea">Order ID</td><td style="padding:8px 0;text-align:right;font-family:monospace;font-size:12px;border-bottom:1px solid #f0eeea">${orderId || '—'}</td></tr>
-              <tr><td style="padding:8px 0;color:#77736e">Time (IST)</td><td style="padding:8px 0;text-align:right">${timestamp}</td></tr>
-            </table>
-            <p style="font-size:12px;color:#77736e;margin-top:20px">This is an automated notification from your payment system.</p>
+            <p><strong>Customer:</strong> ${safeName}</p>
+            <p><strong>Email:</strong> ${safeEmail}</p>
+            <p><strong>Amount:</strong> ${safeAmount}</p>
+            <p><strong>Provider:</strong> ${safeProvider}</p>
+            <p><strong>Payment ID:</strong> ${safePaymentId}</p>
+            <p><strong>Order ID:</strong> ${safeOrderId}</p>
+            <p><strong>Date:</strong> ${escapeHtml(timestamp)}</p>
           </div>
         `,
-        ...(attachment ? { attachments: [attachment] } : {}),
+        attachments,
       }
     : null;
 
-  // Send both in parallel; one failure won't block the other
   const results = await Promise.allSettled([
     transporter.sendMail(customerMail),
     adminMail ? transporter.sendMail(adminMail) : Promise.resolve(),
   ]);
 
-  results.forEach((r, i) => {
-    if (r.status === 'rejected') {
+  results.forEach((result, index) => {
+    if (result.status === 'rejected') {
       console.error(
-        `Email send failed (${i === 0 ? 'customer' : 'admin'}):`,
-        r.reason?.message || r.reason
+        `Payment email failed (${index === 0 ? 'customer' : 'admin'}):`,
+        getErrorMessage(result.reason)
       );
     }
   });
 };
 
 /* ============================================================
-   RAZORPAY CONTROLLERS
-   ============================================================ */
+   RAZORPAY: CREATE ORDER
+============================================================ */
 
 export const createOrder = async (req, res) => {
   try {
-    const { amount, currency = 'INR' } = req.body;
+    const amount = Number(req.body?.amount);
+    const currency = req.body?.currency || 'INR';
 
-    if (!Number.isInteger(amount) || amount < 100 || amount > 100000000) {
-      return res
-        .status(400)
-        .json({ error: 'Amount must be between ₹1 and ₹1,000,000, in paise' });
+    if (
+      !Number.isSafeInteger(amount) ||
+      amount < 100 ||
+      amount > 100000000
+    ) {
+      return res.status(400).json({
+        success: false,
+        error: 'Amount must be between ₹1 and ₹1,000,000, in paise',
+      });
     }
+
     if (currency !== 'INR') {
-      return res.status(400).json({ error: 'Only INR payments are supported' });
+      return res.status(400).json({
+        success: false,
+        error: 'Only INR payments are supported by Razorpay',
+      });
     }
 
     const { client, key_id } = getRazorpay();
+
     const order = await client.orders.create({
       amount,
       currency,
@@ -422,16 +550,25 @@ export const createOrder = async (req, res) => {
     });
 
     return res.status(201).json({
+      success: true,
       id: order.id,
       amount: order.amount,
       currency: order.currency,
       key: key_id,
     });
   } catch (error) {
-    console.error('Razorpay order creation error:', error);
-    return res.status(500).json({ error: 'Unable to create payment order' });
+    console.error('Razorpay order creation error:', getErrorMessage(error));
+
+    return res.status(500).json({
+      success: false,
+      error: 'Unable to create Razorpay payment order',
+    });
   }
 };
+
+/* ============================================================
+   RAZORPAY: VERIFY PAYMENT
+============================================================ */
 
 export const verifyPayment = async (req, res) => {
   try {
@@ -439,88 +576,156 @@ export const verifyPayment = async (req, res) => {
       razorpay_order_id,
       razorpay_payment_id,
       razorpay_signature,
-      // Optional — pass these from the frontend for email notifications
       name,
       email,
-      amount,
-    } = req.body;
+    } = req.body || {};
 
-    if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
-      return res.status(400).json({ error: 'Missing payment details' });
+    if (
+      !razorpay_order_id ||
+      !razorpay_payment_id ||
+      !razorpay_signature
+    ) {
+      return res.status(400).json({
+        success: false,
+        error: 'Missing payment details',
+      });
     }
 
-    const body = `${razorpay_order_id}|${razorpay_payment_id}`;
+    if (
+      typeof razorpay_order_id !== 'string' ||
+      typeof razorpay_payment_id !== 'string' ||
+      typeof razorpay_signature !== 'string' ||
+      !/^[a-f0-9]{64}$/i.test(razorpay_signature)
+    ) {
+      return res.status(400).json({
+        success: false,
+        error: 'Invalid payment details format',
+      });
+    }
+
     const secret = process.env.RAZORPAY_KEY_SECRET;
+
     if (!secret) {
-      return res
-        .status(500)
-        .json({ error: 'Payment verification is not configured' });
+      return res.status(500).json({
+        success: false,
+        error: 'Razorpay verification is not configured',
+      });
     }
+
+    // Verify Razorpay signature.
+    const body = `${razorpay_order_id}|${razorpay_payment_id}`;
 
     const expectedSignature = crypto
       .createHmac('sha256', secret)
       .update(body)
-      .digest('hex');
+      .digest();
 
-    const expected = Buffer.from(expectedSignature, 'hex');
-    const received = Buffer.from(razorpay_signature, 'hex');
+    const receivedSignature = Buffer.from(
+      razorpay_signature,
+      'hex'
+    );
+
     const isAuthentic =
-      expected.length === received.length &&
-      crypto.timingSafeEqual(expected, received);
+      expectedSignature.length === receivedSignature.length &&
+      crypto.timingSafeEqual(expectedSignature, receivedSignature);
 
-    if (isAuthentic) {
-      // Payment is authentic — update your DB, mark order as paid, etc.
-      // Example: await Order.update({ status: 'paid' }, { where: { id: razorpay_order_id } });
-
-      // Fire-and-forget email notifications (don't block the response)
-      if (email) {
-        sendPaymentEmails({
-          customerEmail: email,
-          customerName: name,
-          amount: amount ? amount / 100 : 0, // paise → rupees
-          currency: 'INR',
-          paymentId: razorpay_payment_id,
-          orderId: razorpay_order_id,
-          provider: 'Razorpay',
-        }).catch((err) => console.error('Email notification failed:', err));
-      }
-
-      return res.status(200).json({
-        success: true,
-        message: 'Payment verified successfully',
-        payment_id: razorpay_payment_id,
+    if (!isAuthentic) {
+      return res.status(400).json({
+        success: false,
+        error: 'Invalid Razorpay payment signature',
       });
     }
 
-    return res.status(400).json({
-      success: false,
-      error: 'Invalid signature — payment verification failed',
+    // Verify actual payment details directly with Razorpay.
+    const { client } = getRazorpay();
+
+    const [payment, order] = await Promise.all([
+      client.payments.fetch(razorpay_payment_id),
+      client.orders.fetch(razorpay_order_id),
+    ]);
+
+    if (
+      payment.order_id !== razorpay_order_id ||
+      payment.status !== 'captured' ||
+      payment.currency !== 'INR' ||
+      order.currency !== 'INR' ||
+      Number(payment.amount) !== Number(order.amount)
+    ) {
+      return res.status(400).json({
+        success: false,
+        error: 'Payment amount, order or capture status could not be verified',
+      });
+    }
+
+    // Never trust an amount sent by the frontend.
+    const verifiedAmount = Number(payment.amount) / 100;
+
+    // Send receipt only after successful verification.
+    if (isValidEmail(email)) {
+      sendPaymentEmails({
+        customerEmail: email.trim(),
+        customerName: name,
+        amount: verifiedAmount,
+        currency: 'INR',
+        paymentId: razorpay_payment_id,
+        orderId: razorpay_order_id,
+        provider: 'Razorpay',
+      }).catch((error) => {
+        console.error('Razorpay email error:', getErrorMessage(error));
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: 'Payment verified successfully',
+      payment_id: razorpay_payment_id,
+      order_id: razorpay_order_id,
+      amount: verifiedAmount,
+      currency: payment.currency,
+      status: payment.status,
     });
   } catch (error) {
-    console.error('Razorpay verification error:', error);
-    return res
-      .status(500)
-      .json({ error: 'Internal server error during verification' });
+    console.error('Razorpay verification error:', getErrorMessage(error));
+
+    return res.status(500).json({
+      success: false,
+      error: 'Unable to verify Razorpay payment',
+    });
   }
 };
 
 /* ============================================================
-   PAYPAL CONTROLLERS
-   ============================================================ */
+   PAYPAL: CREATE ORDER
+============================================================ */
 
 export const createPayPalOrder = async (req, res) => {
   try {
-    const { amount, currency = 'USD', name, email } = req.body;
+    const amount = Number(req.body?.amount);
+    const currency = String(req.body?.currency || 'USD').toUpperCase();
 
-    const numericAmount = Number(amount);
-    if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
-      return res
-        .status(400)
-        .json({ error: 'Amount must be a positive number' });
-    }
-    if (currency === 'INR') {
+    // Supported currencies for this integration.
+    const supportedCurrencies = [
+      'USD',
+      'EUR',
+      'GBP',
+      'CAD',
+      'AUD',
+      'SGD',
+      'NZD',
+      'CHF',
+    ];
+
+    if (!Number.isFinite(amount) || amount <= 0 || amount > 1000000) {
       return res.status(400).json({
-        error: 'PayPal does not support INR. Use USD or another supported currency.',
+        success: false,
+        error: 'Invalid PayPal payment amount',
+      });
+    }
+
+    if (!supportedCurrencies.includes(currency)) {
+      return res.status(400).json({
+        success: false,
+        error: 'Unsupported PayPal currency',
       });
     }
 
@@ -538,17 +743,13 @@ export const createPayPalOrder = async (req, res) => {
         purchase_units: [
           {
             reference_id: `dgp_${Date.now()}`,
-            description: 'Digital Growth Partner — Service payment',
+            description: 'Digital Growth Partner - Service payment',
             amount: {
               currency_code: currency,
-              value: numericAmount.toFixed(2),
+              value: amount.toFixed(2),
             },
           },
         ],
-        payer: {
-          ...(name ? { name: { given_name: name } } : {}),
-          ...(email ? { email_address: email } : {}),
-        },
         application_context: {
           brand_name: 'Digital Growth Partner',
           shipping_preference: 'NO_SHIPPING',
@@ -558,26 +759,51 @@ export const createPayPalOrder = async (req, res) => {
     });
 
     const data = await response.json();
-    if (!response.ok) {
-      console.error('PayPal create-order error:', data);
-      return res.status(502).json({
-        error: data?.message || 'Unable to create PayPal order',
+
+    if (!response.ok || !data.id) {
+      console.error('PayPal create-order error:', {
+        status: response.status,
+        message: data?.message,
         details: data?.details,
+      });
+
+      return res.status(502).json({
+        success: false,
+        error: 'Unable to create PayPal order',
       });
     }
 
-    return res.status(201).json({ id: data.id, status: data.status });
+    return res.status(201).json({
+      success: true,
+      id: data.id,
+      status: data.status,
+    });
   } catch (error) {
-    console.error('PayPal order creation error:', error);
-    return res.status(500).json({ error: 'Unable to create PayPal order' });
+    console.error('PayPal order creation error:', getErrorMessage(error));
+
+    return res.status(500).json({
+      success: false,
+      error: 'Unable to create PayPal order',
+    });
   }
 };
 
+/* ============================================================
+   PAYPAL: CAPTURE ORDER
+============================================================ */
+
 export const capturePayPalOrder = async (req, res) => {
   try {
-    const { orderId } = req.body;
-    if (!orderId) {
-      return res.status(400).json({ error: 'Missing orderId' });
+    const { orderId } = req.body || {};
+
+    if (
+      typeof orderId !== 'string' ||
+      !/^[A-Z0-9-]+$/i.test(orderId)
+    ) {
+      return res.status(400).json({
+        success: false,
+        error: 'Invalid or missing PayPal order ID',
+      });
     }
 
     const accessToken = await getPayPalAccessToken();
@@ -595,81 +821,119 @@ export const capturePayPalOrder = async (req, res) => {
     );
 
     const data = await response.json();
+
     if (!response.ok) {
-      console.error('PayPal capture error:', data);
-      return res.status(502).json({
-        error: data?.message || 'Unable to capture PayPal payment',
+      console.error('PayPal capture error:', {
+        status: response.status,
+        message: data?.message,
         details: data?.details,
+      });
+
+      return res.status(502).json({
+        success: false,
+        error: 'Unable to capture PayPal payment',
       });
     }
 
     if (data.status !== 'COMPLETED') {
       return res.status(400).json({
-        error: `PayPal payment not completed (status: ${data.status})`,
+        success: false,
+        error: `PayPal payment is not completed. Current status: ${data.status}`,
       });
     }
 
-    const capture = data.purchase_units?.[0]?.payments?.captures?.[0] || null;
+    const capture =
+      data.purchase_units?.[0]?.payments?.captures?.find(
+        (item) => item.status === 'COMPLETED'
+      );
 
-    // Payment is authentic — update your DB, mark order as paid, etc.
-    // Example: await Order.update({ status: 'paid' }, { where: { id: orderId } });
+    if (!capture?.id || !capture.amount?.value || !capture.amount?.currency_code) {
+      return res.status(400).json({
+        success: false,
+        error: 'PayPal capture details are incomplete',
+      });
+    }
 
-    // Fire-and-forget email notifications (with PDF receipt)
-    sendPaymentEmails({
-      customerEmail: data.payer?.email_address,
-      customerName: data.payer?.name?.given_name,
-      amount: capture?.amount?.value,
-      currency: capture?.amount?.currency_code || 'USD',
-      paymentId: capture?.id,
-      orderId: data.id,
-      provider: 'PayPal',
-    }).catch((err) => console.error('Email notification failed:', err));
+    const capturedAmount = Number(capture.amount.value);
+
+    if (!Number.isFinite(capturedAmount) || capturedAmount <= 0) {
+      return res.status(400).json({
+        success: false,
+        error: 'Invalid captured payment amount',
+      });
+    }
+
+    // PayPal's returned payer information is used for receipt delivery.
+    const customerEmail = data.payer?.email_address;
+    const customerName = data.payer?.name?.given_name;
+
+    if (isValidEmail(customerEmail)) {
+      sendPaymentEmails({
+        customerEmail,
+        customerName,
+        amount: capturedAmount,
+        currency: capture.amount.currency_code,
+        paymentId: capture.id,
+        orderId: data.id,
+        provider: 'PayPal',
+      }).catch((error) => {
+        console.error('PayPal email error:', getErrorMessage(error));
+      });
+    }
 
     return res.status(200).json({
       success: true,
       message: 'PayPal payment captured successfully',
       order_id: data.id,
-      capture_id: capture?.id || null,
-      amount: capture?.amount || null,
+      capture_id: capture.id,
+      amount: capture.amount,
       payer: data.payer || null,
+      status: data.status,
     });
   } catch (error) {
-    console.error('PayPal capture error:', error);
-    return res
-      .status(500)
-      .json({ error: 'Internal server error during capture' });
+    console.error('PayPal capture error:', getErrorMessage(error));
+
+    return res.status(500).json({
+      success: false,
+      error: 'Unable to capture PayPal payment',
+    });
   }
 };
 
 /* ============================================================
-   PAYPAL WEBHOOK VERIFICATION (optional, production-ready stub)
-   ============================================================ */
+   PAYPAL: WEBHOOK VERIFICATION
+============================================================ */
 
 export const verifyPayPalWebhook = async (req, res) => {
   try {
     const webhookId = process.env.PAYPAL_WEBHOOK_ID;
+
     if (!webhookId) {
-      return res
-        .status(500)
-        .json({ error: 'PayPal webhook is not configured' });
+      return res.status(500).json({
+        success: false,
+        error: 'PayPal webhook is not configured',
+      });
     }
 
-    const {
-      'paypal-auth-algo': authAlgo,
-      'paypal-cert-url': certUrl,
-      'paypal-transmission-id': transmissionId,
-      'paypal-transmission-sig': transmissionSig,
-      'paypal-transmission-time': transmissionTime,
-    } = req.headers;
+    const authAlgo = req.headers['paypal-auth-algo'];
+    const certUrl = req.headers['paypal-cert-url'];
+    const transmissionId = req.headers['paypal-transmission-id'];
+    const transmissionSig = req.headers['paypal-transmission-sig'];
+    const transmissionTime = req.headers['paypal-transmission-time'];
 
     if (
       !authAlgo ||
       !certUrl ||
       !transmissionId ||
       !transmissionSig ||
-      !transmissionTime
+      !transmissionTime ||
+      !req.body ||
+      typeof req.body !== 'object'
     ) {
-      return res.status(400).json({ error: 'Missing PayPal webhook headers' });
+      return res.status(400).json({
+        success: false,
+        error: 'Missing PayPal webhook headers or event body',
+      });
     }
 
     const accessToken = await getPayPalAccessToken();
@@ -696,22 +960,32 @@ export const verifyPayPalWebhook = async (req, res) => {
     );
 
     const data = await response.json();
+
     if (!response.ok || data.verification_status !== 'SUCCESS') {
+      console.error('PayPal webhook verification failed:', {
+        status: response.status,
+        verificationStatus: data?.verification_status,
+      });
+
       return res.status(400).json({
         success: false,
         error: 'Invalid PayPal webhook signature',
-        verification_status: data?.verification_status,
       });
     }
 
-    // Event is verified — handle it (e.g. PAYMENT.CAPTURE.COMPLETED)
-    // Example: await Order.update({ status: 'paid' }, { where: { id: req.body.resource?.supplementary_data?.related_ids?.order_id } });
+    // Signature verified. Process the event and update your database here.
+    // Do not mark an order paid based only on an unverified webhook.
 
-    return res.status(200).json({ success: true, verified: true });
+    return res.status(200).json({
+      success: true,
+      verified: true,
+    });
   } catch (error) {
-    console.error('PayPal webhook verification error:', error);
-    return res
-      .status(500)
-      .json({ error: 'Internal server error during webhook verification' });
+    console.error('PayPal webhook error:', getErrorMessage(error));
+
+    return res.status(500).json({
+      success: false,
+      error: 'Unable to verify PayPal webhook',
+    });
   }
 };

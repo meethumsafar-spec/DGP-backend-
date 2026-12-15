@@ -1,57 +1,169 @@
-import dotenv from 'dotenv';
+// import dotenv from 'dotenv';
+// import express from 'express';
+// import path from 'path';
+// import fs from 'fs';
+// import cors from 'cors';
+// import { fileURLToPath } from 'url';
+// import sendRes from './utils/sendRes.js';
+// import { isReactRoute } from './utils/clientRoutes.js';
+
+// import contactRoutes from './routes/contactRoutes.js';
+// import paymentRoutes from './routes/paymentRoutes.js';
+
+// dotenv.config();
+
+// const app = express();
+
+// const __filename = fileURLToPath(import.meta.url);
+// const __dirname = path.dirname(__filename);
+
+// app.use(express.json());
+// app.use(express.urlencoded({ extended: true }));
+
+// const allowedOrigins = process.env.CLIENT_URL ? process.env.CLIENT_URL.split(',') : ['*'];
+
+// app.use(cors({
+//   origin: allowedOrigins,
+//   methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
+//   allowedHeaders: ['Content-Type', 'Authorization'],
+// }));
+
+// app.get('/health', (req, res) => {
+//   return sendRes(res, 200, true, 'Server is healthy', { status: 'ok', timestamp: new Date().toISOString() });
+// });
+
+// const baseApiPath = '/api/v1';
+// app.use(`${baseApiPath}/contact`, contactRoutes);
+// app.use(`${baseApiPath}/payment`, paymentRoutes);
+
+
+// const reactBuildPath = path.join(__dirname, 'react-app');
+// const reactIndexPath = path.join(reactBuildPath, 'index.html');
+
+// const hasReactBuild = fs.existsSync(reactBuildPath);
+// const hasReactIndex = fs.existsSync(reactIndexPath);
+
+// if (hasReactBuild) {
+//   app.use(express.static(reactBuildPath));
+// } else {
+//   console.warn(`React build folder not found: ${reactBuildPath}`);
+// }
+
+// app.get(/.*/, (req, res) => {
+//   if (!hasReactBuild || !hasReactIndex) {
+//     return sendRes(res, 404, false, 'React application build not found');
+//   }
+
+//   if (!isReactRoute(req.path)) {
+//     return res.status(404).sendFile(reactIndexPath);
+//   }
+
+//   return res.sendFile(reactIndexPath);
+// });
+
+// app.use((err, req, res, next) => {
+//   console.error(`Server Error: ${err?.message}`);
+
+//   if (res.headersSent) {
+//     return next(err);
+//   }
+
+//   return sendRes(res, 500, false, err?.message || 'Internal server error');
+// });
+
+// const PORT = process.env.PORT || 3000;
+
+// app.listen(PORT, () => {
+//   console.log(`Server is running on port ${PORT}`);
+//   console.log(`React build: ${hasReactBuild ? 'available' : 'missing'}`);
+// });
+
+
+
+import 'dotenv/config';
+
 import express from 'express';
 import path from 'path';
 import fs from 'fs';
 import cors from 'cors';
 import { fileURLToPath } from 'url';
+
 import sendRes from './utils/sendRes.js';
 import { isReactRoute } from './utils/clientRoutes.js';
 
 import contactRoutes from './routes/contactRoutes.js';
 import paymentRoutes from './routes/paymentRoutes.js';
 
-dotenv.config();
-
 const app = express();
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-app.use(express.json());
+// Parse configured frontend origins and remove accidental spaces.
+const allowedOrigins = (process.env.CLIENT_URL || '')
+  .split(',')
+  .map((origin) => origin.trim())
+  .filter(Boolean);
+
+app.use(
+  cors({
+    origin(origin, callback) {
+      // Allow requests without an Origin header (e.g. server-to-server).
+      if (!origin) return callback(null, true);
+
+      // Only allow all origins when explicitly configured with "*".
+      if (allowedOrigins.includes('*')) return callback(null, true);
+
+      if (allowedOrigins.includes(origin)) return callback(null, true);
+
+      return callback(new Error(`CORS blocked for origin: ${origin}`));
+    },
+    methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Authorization'],
+  })
+);
+
+app.use(express.json({ limit: '1mb' }));
 app.use(express.urlencoded({ extended: true }));
 
-const allowedOrigins = process.env.CLIENT_URL ? process.env.CLIENT_URL.split(',') : ['*'];
-
-app.use(cors({
-  origin: allowedOrigins,
-  methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization'],
-}));
-
 app.get('/health', (req, res) => {
-  return sendRes(res, 200, true, 'Server is healthy', { status: 'ok', timestamp: new Date().toISOString() });
+  return sendRes(res, 200, true, 'Server is healthy', {
+    status: 'ok',
+    timestamp: new Date().toISOString(),
+  });
 });
 
 const baseApiPath = '/api/v1';
+
 app.use(`${baseApiPath}/contact`, contactRoutes);
 app.use(`${baseApiPath}/payment`, paymentRoutes);
 
+// Return JSON for unknown API routes instead of the React application.
+app.use('/api', (req, res) => {
+  return res.status(404).json({
+    success: false,
+    error: 'API route not found',
+    path: req.originalUrl,
+  });
+});
 
+// Serve React build if it exists.
 const reactBuildPath = path.join(__dirname, 'react-app');
 const reactIndexPath = path.join(reactBuildPath, 'index.html');
 
-const hasReactBuild = fs.existsSync(reactBuildPath);
-const hasReactIndex = fs.existsSync(reactIndexPath);
+const hasReactBuild =
+  fs.existsSync(reactBuildPath) && fs.existsSync(reactIndexPath);
 
 if (hasReactBuild) {
   app.use(express.static(reactBuildPath));
 } else {
-  console.warn(`React build folder not found: ${reactBuildPath}`);
+  console.warn(`React build not found: ${reactBuildPath}`);
 }
 
+// React SPA fallback.
 app.get(/.*/, (req, res) => {
-  if (!hasReactBuild || !hasReactIndex) {
-    return sendRes(res, 404, false, 'React application build not found');
+  if (!hasReactBuild) {
+    return res.status(404).send('React application build not found');
   }
 
   if (!isReactRoute(req.path)) {
@@ -61,19 +173,23 @@ app.get(/.*/, (req, res) => {
   return res.sendFile(reactIndexPath);
 });
 
+// Central error handler.
 app.use((err, req, res, next) => {
-  console.error(`Server Error: ${err?.message}`);
+  console.error('Server error:', err?.message || err);
 
-  if (res.headersSent) {
-    return next(err);
-  }
+  if (res.headersSent) return next(err);
 
-  return sendRes(res, 500, false, err?.message || 'Internal server error');
+  const isCorsError = err?.message?.startsWith('CORS blocked');
+
+  return res.status(isCorsError ? 403 : 500).json({
+    success: false,
+    error: isCorsError ? 'Origin not allowed' : 'Internal server error',
+  });
 });
 
-const PORT = process.env.PORT || 3000;
+const PORT = Number(process.env.PORT) || 4001;
 
 app.listen(PORT, () => {
-  console.log(`Server is running on port ${PORT}`);
+  console.log(`Server running on port ${PORT}`);
   console.log(`React build: ${hasReactBuild ? 'available' : 'missing'}`);
 });
