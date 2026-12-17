@@ -1,89 +1,56 @@
-// import express from 'express';
-// import {
-//   // Razorpay
-//   createOrder,
-//   verifyPayment,
-//   // PayPal
-//   createPayPalOrder,
-//   capturePayPalOrder,
-//   verifyPayPalWebhook,
-// } from '../controllers/paymentController.js';
-
-// const router = express.Router();
-
-// /* ============================================================
-//    RAZORPAY ROUTES
-//    ============================================================ */
-
-// /**
-//  * POST /payment/create-order
-//  * Body: { amount: number (paise), currency?: "INR" }
-//  * Creates a Razorpay order and returns { id, amount, currency, key }
-//  */
-// router.post('/create-order', createOrder);
-
-// /**
-//  * POST /payment/verify-payment
-//  * Body: { razorpay_order_id, razorpay_payment_id, razorpay_signature }
-//  * Verifies the HMAC signature and returns { success, message, payment_id }
-//  */
-// router.post('/verify-payment', verifyPayment);
-
-// /* ============================================================
-//    PAYPAL ROUTES
-//    ============================================================ */
-
-// /**
-//  * POST /payment/paypal/create-order
-//  * Body: { amount: number (decimal), currency?: "USD", name?, email? }
-//  * Creates a PayPal order and returns { id, status }
-//  */
-// router.post('/paypal/create-order', createPayPalOrder);
-
-// /**
-//  * POST /payment/paypal/capture-order
-//  * Body: { orderId: string }
-//  * Captures an approved PayPal order and returns capture details
-//  */
-// router.post('/paypal/capture-order', capturePayPalOrder);
-
-// /**
-//  * POST /payment/paypal/webhook
-//  * Headers: paypal-auth-algo, paypal-cert-url, paypal-transmission-id,
-//  *          paypal-transmission-sig, paypal-transmission-time
-//  * Body: raw PayPal webhook event JSON
-//  * Verifies the webhook signature via PayPal's API
-//  */
-// router.post('/paypal/webhook', verifyPayPalWebhook);
-
-// export default router;
-
-
-
-
-
-
-
-
 import express from 'express';
+import rateLimit from 'express-rate-limit';
 
 import {
-  createOrder,
-  verifyPayment,
-  createPayPalOrder,
-  capturePayPalOrder,
-  verifyPayPalWebhook,
+  startRazorpay,
+  verifyRazorpay,
+  startPayPal,
+  capturePayPal,
 } from '../controllers/paymentController.js';
+import { razorpayWebhook, paypalWebhook } from '../controllers/webhooks.js';
+import {
+  paymentQuote,
+  startSubscription,
+  confirmRazorpaySubscription,
+  confirmPayPalSubscription,
+  manageSubscription,
+  cancelSubscription,
+} from '../controllers/subscriptionController.js';
 
-const router = express.Router();
+/* Browser routes: mounted at /api/v1/payment */
+export const router = express.Router();
 
-// Razorpay
-router.post('/create-order', createOrder);
-router.post('/verify-payment', verifyPayment);
+router.use(
+  rateLimit({
+    windowMs: 10 * 60 * 1000,
+    limit: 30,
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    message: { success: false, error: 'Too many attempts. Please try again in a few minutes.' },
+  })
+);
+router.use(express.json({ limit: '10kb' }));
 
-// PayPal
-router.post('/paypal/create-order', createPayPalOrder);
-router.post('/paypal/capture-order', capturePayPalOrder);
-router.post('/paypal/webhook', verifyPayPalWebhook);
+// One-time Razorpay checkout: create a catalog-priced order, then verify its signature.
+router.post('/razorpay/start', startRazorpay);
+router.post('/razorpay/verify', verifyRazorpay);
 
-export default router;
+// One-time PayPal checkout: create an order, then capture it after customer approval.
+router.post('/paypal/start', startPayPal);
+router.post('/paypal/capture', capturePayPal);
+// Recurring subscription creation, status, and cancellation routes are intentionally disabled.
+// Active billing-choice and subscription routes are added alongside the preserved one-time routes.
+router.post('/quote', paymentQuote);
+router.post('/subscriptions/start', startSubscription);
+router.post('/subscriptions/razorpay/verify', confirmRazorpaySubscription);
+router.post('/subscriptions/paypal/confirm', confirmPayPalSubscription);
+router.post('/subscriptions/manage', manageSubscription);
+router.post('/subscriptions/cancel', cancelSubscription);
+
+/* Provider webhooks: mounted at /api/v1/payment/webhooks.
+   The raw body is required for signature verification. */
+export const webhooks = express.Router();
+
+webhooks.use(express.raw({ type: 'application/json', limit: '200kb' }));
+webhooks.post('/razorpay', razorpayWebhook);
+webhooks.post('/paypal', paypalWebhook);

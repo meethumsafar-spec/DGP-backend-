@@ -1,0 +1,134 @@
+# Pricing and payment overview
+
+## Pricing page
+
+The web client renders pricing at `dgp-web/src/pages/Pricing.jsx`.
+
+- Featured service cards list eight offers. SEO is shown as `₹9,999 / month` and Email Marketing as `₹8,999 / month`; the other six show `Custom Pricing`.
+- Custom priced offers link to `/contact-us` and do not enter checkout.
+- The two displayed monthly offers link to `/payment` and pass the offer title in React Router navigation state as `service`.
+- Three monthly growth plans are displayed: Starter Growth ($299), Business Growth ($499), and Business Scale ($899). Each plan button links to `/payment` and passes the plan name as `service`.
+- The displayed prices and selected service are presentation/navigation data only. The client does not pass a plan price to the payment API or bind checkout amount to the selected offer.
+
+## Payment page and shared behavior
+
+`dgp-web/src/pages/Payment.jsx` renders `PaymentComponent.jsx`. The payment page reads `location.state.service` to show the selected service name. If the user opens `/payment` directly or refreshes without router state, no service is selected. The form collects name, email, and an amount entered by the customer; the amount is not prefilled from pricing. The browser requires a name, valid email, and amount of at least 1, with decimal amounts allowed. The user chooses Razorpay (INR) or PayPal (USD).
+
+The frontend API client (`dgp-web/src/services/api.js`) sends JSON to `${VITE_API_BASE_URL || "http://localhost:4001"}/api/v1`. The backend mounts payment routes at `/api/v1/payment` in `dgp-backend/index.js`.
+
+## Razorpay flow (INR)
+
+1. The client loads Razorpay Checkout from `checkout.razorpay.com`.
+2. It posts `POST /api/v1/payment/create-order` with `{ amount: round(form amount * 100), currency: "INR" }`. Amount is sent in paise.
+3. `createOrder` accepts only safe integer amounts from 100 through 100,000,000 paise (₹1–₹1,000,000) and INR. It creates a Razorpay order with a generated `dgp_<timestamp>` receipt and returns the order ID, amount, currency, and public key ID.
+4. The client opens Razorpay Checkout with the returned order details and prefills the entered name/email in the provider UI. On successful checkout, Razorpay returns `razorpay_order_id`, `razorpay_payment_id`, and `razorpay_signature` to the browser.
+5. The client posts that provider response to `POST /api/v1/payment/verify-payment`. The backend checks required field types and signature format, verifies the HMAC SHA-256 signature using the server secret, then fetches the payment and order from Razorpay. It requires matching order IDs, captured payment status, INR currency, and equal payment/order amounts.
+6. On successful verification, the API responds with payment/order IDs, verified amount, currency, and status; the UI displays confirmation. Failed checkout or verification is surfaced as a status message.
+
+Email behavior: the verification controller can send a customer/admin receipt email when a valid `email` is in the request body. However, the current frontend sends only the Razorpay `response` object to `/verify-payment`; it does not include the form `name` or `email`. Therefore the current Razorpay client flow does not provide the email fields expected by the backend and will not send the customer receipt through this path. Receipt PDF/email generation is in `paymentController.js`.
+
+## PayPal flow (USD)
+
+1. The browser collects the customer's name, email, and amount, then posts `{ amount, currency: "USD", name, email }` to `POST /api/v1/payment/paypal/create-order`.
+2. The backend validates the amount and currency, obtains a PayPal access token with server-side credentials, creates a CAPTURE order with trusted return/cancel URLs, and returns the order ID and PayPal approval URL. PayPal Client ID and Secret are not configured or stored in the frontend.
+3. The browser redirects the customer to the approval URL returned by the backend.
+4. After PayPal approval, PayPal returns the customer to `/payment` with the order ID in the `token` query parameter. The frontend posts `{ orderId }` to `POST /api/v1/payment/paypal/capture-order`.
+5. The backend captures the order with PayPal, requires `COMPLETED`, validates capture ID/amount/currency, and uses payer email/name returned by PayPal for receipt email. It returns order ID, capture ID, amount, payer, and status. The UI displays success or an error.
+
+The backend also exposes `POST /api/v1/payment/paypal/webhook`, which verifies PayPal webhook signatures when configured. The current payment component does not call this endpoint.
+
+## Data storage and boundaries
+
+The inspected payment handlers create orders with the payment providers and verify/capture them, then send email receipts asynchronously. They do not write subscription, customer, plan, or transaction records to an application database. The pricing plan name is not included in either provider order or subsequent verification/capture request. Consequently this is currently a one-time service payment checkout; the monthly labels on pricing do not create recurring billing or a persisted subscription in the inspected flow. Provider credentials are read from backend environment variables and are intentionally not documented here.
+
+## Re-examination findings
+
+The existing code confirms there is no automatic monthly billing yet. Pricing labels say “/ month”, but both provider flows are one-time order/capture flows. The checkout amount is user-entered, and the selected offer name is not sent to the backend. The growth plan prices are shown in USD while Razorpay checkout is INR and PayPal checkout is USD; no currency conversion or plan-to-price mapping exists. Subscription work should replace the free-form amount for priced plans with server-owned catalog data. Custom-priced offers should continue to use a quote/contact flow until a price is agreed.
+
+## Proposed monthly auto-pay design (not implemented)
+
+### Customer experience
+
+1. Customer chooses a fixed monthly plan and sees its amount, billing currency, renewal interval, and cancellation terms before checkout. A selected plan is carried as a stable plan key (not only display text).
+2. Customer enters contact details and picks a supported recurring-payment provider. The app creates a pending subscription through its backend; the provider collects the payment method/mandate and customer approval. The app must never collect or store raw card or bank credentials.
+3. The provider confirms creation/activation asynchronously. Show “pending” until a verified provider event confirms the subscription is active; do not grant service access merely because the browser returned from checkout.
+4. On each renewal, process verified provider events, record the invoice/payment outcome, and notify the customer. Failed renewals follow the provider retry policy and a configurable grace period; after recovery attempts/grace period, mark the subscription past due or suspended and pause service access.
+5. Provide a customer route or support process to view status, next billing date, payment history, and cancel. Cancellation should stop future renewals, preserve access according to the disclosed policy, and be confirmed by the provider before the local status is final.
+
+### Recommended backend and data flow
+
+1. Define a server-side catalog mapping immutable plan keys to exact amount, currency, monthly interval, provider plan IDs, and active status. Never trust price/currency supplied by the browser. Keep separate provider plans where currencies or provider capabilities differ. The displayed growth plan prices are USD today, so decide whether those plans are USD-only via PayPal or publish INR prices for Razorpay before enabling subscriptions.
+2. Add persistent storage before launch. Minimum records: `customers` (internal ID/contact), `plans` (catalog/version), `subscriptions` (customer, plan, provider, provider subscription ID, status, start/current period/end/cancel fields), `invoices` or `subscription_payments` (provider event/payment IDs, amount/currency/status, billing period), and `webhook_events` (provider event ID, received/processed state for deduplication). Enforce unique provider subscription and event IDs. Store only provider tokens/IDs needed for management, never payment credentials.
+3. Add backend endpoints to create a subscription from a plan key, return safe checkout/approval details, read a customer's subscription, request cancellation, and optionally change plans. Associate the pending record with the provider ID and internal customer before granting access.
+4. Use provider subscription products/plans and recurring approval flows rather than the existing one-time `create-order`/capture endpoints. Razorpay Subscriptions uses provider plans/subscription entities; PayPal Subscriptions uses products/plans/subscriptions. The front end should use corresponding subscription checkout/approval flows. Retain one-time checkout only for genuinely one-off service charges.
+5. Configure HTTPS webhooks for subscription lifecycle and recurring charge outcomes. Verify authenticity with each provider, persist the event, process it idempotently, and respond promptly. Update local status and billing records from verified events; browser callbacks are for UX only and are not the source of truth. Add reconciliation against provider APIs/dashboard for missed events.
+6. Send activation, renewal receipt, failed-payment/action-required, cancellation, and expiry emails from backend state transitions. Ensure retries do not send duplicate receipts. Razorpay's existing webhook endpoint is not shown in this flow; PayPal's current webhook handler verifies incoming messages but must be extended to update subscription records and handle subscription event types.
+7. Add operational controls: sandbox plans and webhook replay checks, logs without secrets/payment data, alerting for webhook failures and unresolved pending/past-due subscriptions, and an admin way to inspect/correct state. Document refund, cancellation, retries, grace period, and access policy before enabling live auto-pay.
+
+### Suggested implementation order
+
+1. Confirm plan prices and currency per market/provider, renewal date rules, trial/setup fee if any, cancellation/refund terms, grace period, and whether all three growth plans are recurring services.
+2. Choose and verify the production database and provider account capabilities for recurring payments in target countries. Create provider products/plans in sandbox and configure webhook URLs/events.
+3. Implement catalog and persistence, then provider subscription creation and webhook-driven state transitions.
+4. Update pricing and checkout to show immutable plan price/currency and recurring consent, remove free-form amount for subscriptions, and add pending/active/failure/cancelled states plus account/support management.
+5. Exercise initial approval, successful renewal, failed renewal/retry, duplicate and out-of-order webhook, cancellation, expiry, and reconciliation in sandbox before enabling production.
+
+Provider references:
+
+- Razorpay Subscriptions: https://razorpay.com/subscriptions/
+- PayPal Subscriptions integration: https://developer.paypal.com/platforms/subscriptions/
+- PayPal subscription webhook events: https://developer.paypal.com/docs/subscriptions/reference/webhooks/
+
+This section is an implementation plan only; it does not claim that recurring billing, persistence, customer account management, or webhook-driven entitlement handling is currently implemented.
+
+## PayPal monthly subscription setup for this website
+
+This is the recommended PayPal path for the USD growth plans. PayPal defines a product, a billing plan, and an individual subscription. Plans are fixed price in one currency, so create distinct PayPal plan IDs for each plan and currency. The existing PayPal one-time order endpoints are not used for recurring billing.
+
+### 1. Create PayPal products and plans
+
+1. Use the PayPal Developer Dashboard to create separate sandbox buyer and business accounts and a sandbox REST app. Point the existing PayPal environment configuration at sandbox while building; switch to live credentials only after the whole flow is tested.
+2. Create one PayPal product for the DGP monthly digital marketing service, or separate products if that better matches how services are sold. Use type `SERVICE` and describe the service clearly.
+3. Create and activate monthly fixed-price plans for the website's three growth plans using the existing displayed USD prices: Starter Growth = USD 299/month, Business Growth = USD 499/month, Business Scale = USD 899/month. Confirm these commercial prices before going live. Each plan uses a regular billing cycle with frequency `MONTH`, interval count `1`, and a recurring total cycle count chosen by the business (use an unlimited/ongoing subscription if that is the intent). Set payment failure threshold and outstanding-balance behavior deliberately; do not silently assume the sample policy.
+4. Save each returned PayPal plan ID in server-side configuration or a database catalog keyed by stable internal names such as `starter_growth`, `business_growth`, and `business_scale`. The browser may send only that internal plan key; the server resolves PayPal plan ID, amount, and currency. Never accept price or plan ID from arbitrary browser input. A PayPal plan supports one currency, so any INR versions require their own PayPal plans and confirmed pricing.
+
+PayPal's integration flow is product -> plan -> subscription. The site can use the Subscriptions JavaScript SDK button with `vault=true` and `intent=subscription`, and a known plan ID, or have the backend create the subscription and return the approval URL. With the button route, the browser's `createSubscription` starts the agreement and `onApprove` returns a subscription ID; send that ID to the backend to associate it with the pending local record and show a pending/confirmation state. The browser approval callback is not proof that backend entitlements should be enabled; wait for a verified activation event. Use the PayPal JavaScript SDK subscription mode in place of the current PayPal order/capture button for monthly plans. Keep the current buttons for one-time payments only.
+
+### 2. Configure PayPal webhook events
+
+In the PayPal Developer Dashboard, open the same REST app used by the website, add the deployed HTTPS listener URL (proposed path: `https://<site-api-host>/api/v1/payment/paypal/webhook`), and subscribe the app to the event types below. PayPal provides a webhook ID for that listener; set it as the backend's webhook ID configuration (`PAYPAL_WEBHOOK_ID`, which the existing verifier reads). Configure separate webhook registrations for sandbox and live apps/environments and use the matching ID in each environment. The endpoint must be public HTTPS, accept PayPal's webhook JSON and headers, and return a 2xx response promptly after safely recording/queuing the event.
+
+Subscribe to these events for the website's lifecycle:
+
+| PayPal event | Website action |
+| --- | --- |
+| `BILLING.SUBSCRIPTION.CREATED` | Save/associate PayPal subscription ID and initial state; do not grant access yet. |
+| `BILLING.SUBSCRIPTION.ACTIVATED` | Mark local subscription active, set plan and billing dates from verified event/resource or fetch current subscription from PayPal; enable service access and send activation email once. |
+| `PAYMENT.SALE.COMPLETED` | Record successful recurring charge/invoice with sale ID, amount, currency, and billing period; send renewal receipt once. |
+| `BILLING.SUBSCRIPTION.PAYMENT.FAILED` | Record failed cycle, notify customer to update payment method, and apply the chosen retry/grace policy. Keep or suspend access according to that policy. |
+| `BILLING.SUBSCRIPTION.SUSPENDED` | Mark suspended; stop/limit service access per policy and notify customer/support. |
+| `BILLING.SUBSCRIPTION.UPDATED` | Refresh plan/status/next billing details and retain an audit record. |
+| `BILLING.SUBSCRIPTION.CANCELLED` | Mark cancellation and stop future service at the policy-defined effective date; notify customer. |
+| `BILLING.SUBSCRIPTION.EXPIRED` | Mark ended and turn off subscription entitlements. |
+| `PAYMENT.SALE.REFUNDED` | Record refund and update payment history; notify customer/admin. |
+| `PAYMENT.SALE.REVERSED` | Record reversal/chargeback and flag the subscription/payment for review; adjust access per policy. |
+|                         
+Plan catalog events (`BILLING.PLAN.CREATED`, `BILLING.PLAN.UPDATED`, `BILLING.PLAN.ACTIVATED`, `BILLING.PLAN.DEACTIVATED`, and `BILLING.PLAN.PRICING-CHANGE.ACTIVATED`) are optional at runtime if plans are created and managed manually in the dashboard. Subscribe to them if the backend will mirror/administer PayPal plan changes, and record changes for audit; an inactive plan should not be offered for new subscriptions. Product events are generally unnecessary unless product metadata is synchronized. Never use a plan event as evidence that a particular customer's subscription is paid.
+
+### 3. Website webhook processing requirements
+
+The current `verifyPayPalWebhook` route verifies a webhook signature using PayPal's verification API and `PAYPAL_WEBHOOK_ID`, but the inspected handler does not persist or dispatch subscription events. Extend it to:
+
+1. Validate required PayPal transmission headers and verify the signature with PayPal before trusting the event. Reject invalid signatures; do not update subscription state from unverified request data.
+2. Validate the event shape/type and identify subscription ID, sale/payment ID, plan ID, and amount/currency where present. If a lifecycle event lacks authoritative fields, fetch the subscription details from PayPal using the server access token.
+3. Insert the PayPal event ID into a durable webhook inbox with a unique constraint before processing. Treat duplicate delivery as already accepted and return 2xx; PayPal may retry deliveries. Do not depend on arrival order: fetch current provider state where needed and guard transitions against stale events.
+4. In a transaction, update the local subscription and/or payment record, append an audit entry, and queue side effects such as entitlements and email. Make emails and service changes idempotent by event/payment ID.
+5. Return 2xx only after the event has been safely persisted or queued. Log failures with event IDs and non-sensitive context; never log access tokens or payment credentials. Reconcile local active/past-due/cancelled subscriptions with PayPal periodically to recover missed webhook processing.
+
+The current app uses `PAYPAL_ENV` to choose sandbox or live API host and uses `PAYPAL_CLIENT_ID` / `PAYPAL_CLIENT_SECRET` only for server calls. The frontend uses a backend-created approval URL and contains no PayPal credential. A future monthly subscription flow should preserve this backend-owned credential model by creating the subscription server-side and redirecting to PayPal's approval URL; plan IDs should come from the server's trusted catalog to prevent plan tampering.
+
+Official references:
+
+- [PayPal subscription integration steps](https://developer.paypal.com/platforms/subscriptions/integrate/) (products, monthly plans, subscription approval, JavaScript SDK, sandbox testing)
+- [PayPal subscription webhook event catalog](https://developer.paypal.com/docs/subscriptions/reference/webhooks/)
+- [PayPal webhook integration and verification](https://developer.paypal.com/api/rest/webhooks/rest/)

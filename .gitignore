@@ -54,6 +54,7 @@ public/uploads/
 # Database files (if using SQLite)
 *.sqlite
 *.sqlite3
+/data/
 
 # Misc
 *.tgz
