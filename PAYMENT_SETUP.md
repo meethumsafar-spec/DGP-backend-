@@ -44,3 +44,22 @@ The existing one-time `PAYMENT.CAPTURE.COMPLETED` event remains handled by the P
 Only after sandbox approval, renewal, failure, duplicate webhook, and cancellation scenarios have been reviewed, set the production backend credentials and webhook identifiers in `.env`, set `PAYPAL_ENV=live`, enable the provider/global subscription flags, and explicitly set `SUBSCRIPTIONS_LIVE_ENABLED=true`. Razorpay live keys must be the production keys. Keep all credentials server side; no provider secret belongs in a `VITE_` variable.
 
 The checkout sends customers to the provider to approve recurring billing. Razorpay cancellation is requested at the end of the current billing cycle; PayPal's cancellation endpoint stops the subscription immediately. The management link is a bearer link sent to the billing email, so customers should treat it as private.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+eyJwbGFuS2V5Ijoic2VvIiwicHJvdmlkZXIiOiJyYXpvcnBheSIsImFtb3VudCI6OTk5OTAwLCJjdXJyZW5jeSI6IklOUiIsInJhdGUiOjEsInJhdGVEYXRlIjpudWxsLCJleHAiOjE3OTc1MDA0Mzc5NDIsIm5vbmNlIjoiZDUyYzM3ZDItY2Y1Ni00ZjJiLWEzNTYtOTMzNjA5MDdkZjYyIn0.ffc661a85bc148cac71335f43f57cb53b50196737977bff536930bfd7c3e2a9d
